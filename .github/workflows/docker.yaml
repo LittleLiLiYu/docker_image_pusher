@@ -1,10 +1,21 @@
-name: Docker
+name: Docker 镜像同步器
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [ main ]
+  # 定时任务：每天北京时间凌晨 2 点（UTC 18:00）
+  schedule:
+    - cron: '17 18 * * *'
 
+  # 手动触发
+  workflow_dispatch:
+
+# 保活提交需要写 contents；其余权限显式收敛为 none
+permissions:
+  contents: write
+
+# 防止定时任务与手动触发重叠跑两份
+concurrency:
+  group: docker-image-pusher
+  cancel-in-progress: false
 
 env:
   ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
@@ -13,145 +24,190 @@ env:
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
 jobs:
-
-  build:
-    name: Pull
+  # 单 job：清理 / 扩容 / 同步必须在同一个 runner 上，拆成多个 job 会各自拿到一台全新空机
+  sync:
+    name: 🚀 同步 Docker 镜像
     runs-on: ubuntu-latest
+    # 硬上限，兜底任何没被 timeout 拦住的挂死（默认 360 分钟太长）
+    timeout-minutes: 240
+
     steps:
-    - name: Before freeing up disk space
-      run: |
-        echo "Before freeing up disk space"
-        echo "=============================================================================="
-        df -hT
-        echo "=============================================================================="
+      - name: 📥 检出代码
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
 
-    # 增加可用磁盘空间
-    - name: Maximize build space
-      uses: easimon/maximize-build-space@master
-      with:
+      - name: 📌 保活提交（防止公共仓库 60 天无提交被 GitHub 停用 schedule）
+        shell: bash
+        run: |
+          set -euo pipefail
+          f=".github/keepalive.txt"
+          month=$(date -u +%Y-%m)
+          if [ -f "$f" ] && [ "$(cat "$f")" = "$month" ]; then
+            echo "本月（$month）已保活，跳过"
+            exit 0
+          fi
+          echo "$month" > "$f"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$f"
+          git commit -m "chore: keepalive $month"
+          # 远端若已前进先 rebase；失败只告警，不拖垮镜像同步
+          git pull --rebase --autostash origin main || echo "⚠️ rebase 失败，尝试直接推送"
+          if git push origin HEAD:main; then
+            echo "✅ 保活提交已推送: $month"
+          else
+            echo "⚠️ 保活提交推送失败（下次定时任务会重试）"
+          fi
 
-        root-reserve-mb: 2048
-        swap-size-mb: 128
-        remove-dotnet: 'true'
-        remove-haskell: 'true'
-        # 如果空间还是不够用，可以把以下开启，清理出更多空间
-        # remove-android: 'true'
-        # remove-codeql: 'true'
-        build-mount-path: '/var/lib/docker/'
+      - name: 🐳 启动 Docker
+        run: |
+          docker version >/dev/null 2>&1 || { sudo systemctl start docker; sleep 3; }
+          docker version
 
-    - name: Restart docker
-      run: sudo service docker restart
+      - name: 处理镜像列表
+        shell: bash
+        run: |
+          set -uo pipefail
 
-    - name: Free up disk space complete
-      run: |
-        echo "Free up disk space complete"
-        echo "=============================================================================="
-        df -hT
-        echo "=============================================================================="
+          # 单次操作超时：先 SIGTERM，30 秒后 SIGKILL（没有 -k 时 docker CLI 不退出会一直挂着）
+          # 实测 push 是跨洋上传，单镜像可达 10 分钟以上；push 卡死时重试比死等更快（正常 6s）
+          PULL_TIMEOUT=900
+          BUILD_TIMEOUT=900
+          PUSH_TIMEOUT=900
+          PUSH_RETRY=3
+          KILL_GRACE=30
 
-    - name: Checkout Code
-      uses: actions/checkout@v4
+          echo "================================================================="
+          echo "开始处理 Docker 镜像 | pull ${PULL_TIMEOUT}s / push ${PUSH_TIMEOUT}s / build ${BUILD_TIMEOUT}s (+${KILL_GRACE}s 硬杀)"
+          echo "================================================================="
+          df -h /
 
-    - name: Docker Setup Buildx
-      uses: docker/setup-buildx-action@v3
+          # 登录阿里云（加超时；失败直接退出，不要带着空凭证空跑）
+          if ! echo "$ALIYUN_REGISTRY_PASSWORD" | timeout -k 10 60 docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"; then
+            echo "❌ 阿里云镜像仓库登录失败"
+            exit 1
+          fi
 
-    - name: Build and push image Aliyun
-      run: |
-        docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
-        # 数据预处理,判断镜像是否重名
-        declare -A duplicate_images
-        declare -A temp_map
-        while IFS= read -r line || [ -n "$line" ]; do
-            # 忽略空行与注释
-            [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
-            fi
-            
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
-            image=$(echo "$line" | awk '{print $NF}')
-            # 将@sha256:等字符删除
-            image="${image%%@*}"
-            echo "image $image"
-            # 获取镜像名:版本号  例如nginx:1.25.3
-            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            echo "image_name_tag $image_name_tag"
-            # 获取命名空间 例如kasmweb,  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
-            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            echo "name_space: $name_space"
-            # 这里不要是空值影响判断
-            name_space="${name_space}_"
-            # 获取镜像名例如nginx
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-            echo "image_name: $image_name"
-            
-            # 如果镜像存在于数组中，则添加temp_map
-            if [[ -n "${temp_map[$image_name]}" ]]; then
-                 # 如果temp_map已经存在镜像名，判断是不是同一命名空间
-                 if [[ "${temp_map[$image_name]}" != $name_space  ]]; then
-                    echo "duplicate image name: $image_name"
-                    duplicate_images[$image_name]="true"
-                 fi
+          if [ ! -f "images.txt" ]; then
+            echo "❌ 找不到 images.txt 文件"
+            exit 1
+          fi
+
+          grep -v '^[[:space:]]*#' images.txt | grep -v '^[[:space:]]*$' > images_clean.txt
+          total=$(wc -l < images_clean.txt)
+          echo "共 $total 个镜像需要处理"
+          echo ""
+
+          success=0
+          failed=0
+          count=0
+          failed_list=""
+
+          while IFS= read -r image_line; do
+            count=$((count + 1))
+            echo "----------------------------------------------------------------"
+            echo "[$count/$total] 处理: $image_line"
+
+            # 拉取镜像（超时 + 硬杀；返回 124/137 说明卡死，跳过该镜像）
+            if timeout --foreground -k "$KILL_GRACE" "$PULL_TIMEOUT" docker pull "$image_line"; then
+              clean_image="${image_line%%@*}"
+              tag=$(basename "$clean_image")
+              target="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$tag"
+
+              docker tag "$clean_image" "$target"
+
+              # 推送：不用 --quiet，卡住时能看到进度停在哪一层
+              # 124/137 = 被 timeout 杀掉（上传挂起）→ 直接重试；其他 rc = 真实错误 → 走重封装
+              push_ok=0
+              rc=0
+              for attempt in $(seq 1 "$PUSH_RETRY"); do
+                timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push "$target"
+                rc=$?
+                if [ "$rc" -eq 0 ]; then
+                  push_ok=1
+                  break
+                fi
+                if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                  echo "⚠️ 推送挂起(${PUSH_TIMEOUT}s，rc=$rc)，第 ${attempt}/${PUSH_RETRY} 次"
+                  [ "$attempt" -lt "$PUSH_RETRY" ] && sleep 10
+                else
+                  echo "⚠️ 直接推送失败(rc=$rc)，转单层重封装: $tag"
+                  break
+                fi
+              done
+
+              if [ "$push_ok" -eq 1 ]; then
+                echo "✅ 成功: $tag"
+                success=$((success + 1))
+              elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                echo "❌ 推送连续挂起 ${PUSH_RETRY} 次: $tag"
+                failed=$((failed + 1))
+                failed_list="$failed_list $tag"
+              else
+                if printf 'FROM %s\n' "$clean_image" | timeout --foreground -k "$KILL_GRACE" "$BUILD_TIMEOUT" docker build --provenance=false -t "$target" - > /tmp/rebuild.log 2>&1; then
+                  tail -2 /tmp/rebuild.log
+                  if timeout --foreground -k "$KILL_GRACE" "$PUSH_TIMEOUT" docker push "$target"; then
+                    echo "✅ 成功(重封装): $tag"
+                    success=$((success + 1))
+                  else
+                    echo "❌ 推送失败(重封装后): $tag"
+                    failed=$((failed + 1))
+                    failed_list="$failed_list $tag"
+                  fi
+                else
+                  echo "❌ 重封装构建失败: $tag"
+                  tail -5 /tmp/rebuild.log
+                  failed=$((failed + 1))
+                  failed_list="$failed_list $tag"
+                fi
+              fi
+
+              docker rmi -f "$clean_image" "$target" 2>/dev/null || true
             else
-                # 存镜像的命名空间
-                temp_map[$image_name]=$name_space
-            fi       
-        done < images.txt
-        
-        
-        while IFS= read -r line || [ -n "$line" ]; do
-            # 忽略空行与注释
-            [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
+              rc=$?
+              if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                echo "⏱️ 拉取超时(${PULL_TIMEOUT}s，rc=$rc) 已强制结束: $image_line"
+              else
+                echo "❌ 拉取失败(rc=$rc): $image_line"
+              fi
+              failed=$((failed + 1))
+              failed_list="$failed_list $image_line"
+              # 杀掉可能残留的拉取进程，避免占着 daemon 拖慢后续镜像
+              docker rmi -f "${image_line%%@*}" 2>/dev/null || true
             fi
-        
-            echo "docker pull $line"
-            docker pull $line
-            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
-            echo "platform is $platform"
-            # 如果存在架构信息 将架构信息拼到镜像名称前面
-            if [ -z "$platform" ]; then
-                platform_prefix=""
-            else
-                platform_prefix="${platform//\//_}_"
-            fi
-            echo "platform_prefix is $platform_prefix"
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
-            image=$(echo "$line" | awk '{print $NF}')
 
-            # 获取 镜像名:版本号  例如nginx:1.25.3
-            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            # 获取命名空间 例如kasmweb  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
-            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            # 获取镜像名例  例如nginx
-            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-        
-            name_space_prefix=""
-            # 如果镜像名重名
-            if [[ -n "${duplicate_images[$image_name]}" ]]; then
-               #如果命名空间非空，将命名空间加到前缀
-               if [[ -n "${name_space}" ]]; then
-                  name_space_prefix="${name_space}_"
-               fi
+            # 每 3 个镜像清理一次
+            if [ $((count % 3)) -eq 0 ]; then
+              echo "--- 定期清理 ---"
+              docker system prune -f 2>/dev/null || true
+              docker builder prune -f 2>/dev/null || true
             fi
-            
-            # 将@sha256:等字符删除
-            image_name_tag="${image_name_tag%%@*}"
-            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
-            echo "docker tag $image $new_image"
-            docker tag $image $new_image
-            echo "docker push $new_image"
-            docker push $new_image
-            echo "开始清理磁盘空间"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="
-            docker rmi $image
-            docker rmi $new_image
-            echo "磁盘空间清理完毕"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="     
-            
-        done < images.txt
+
+          done < images_clean.txt
+
+          echo ""
+          echo "================================================================="
+          echo "处理完成: 成功 $success, 失败 $failed, 总计 $total"
+          echo "================================================================="
+          df -h /
+
+          rm -f images_clean.txt
+
+          # 把结果写进 run summary，日志缺失时也能看到
+          {
+            echo "### Docker 镜像同步结果"
+            echo "- 成功: $success / 总计: $total"
+            echo "- 失败: $failed"
+            [ -n "$failed_list" ] && echo "- 失败列表:$failed_list"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 只要有失败就标记工作流失败
+          [ "$failed" -gt 0 ] && exit 1 || true
+
+      - name: 🧹 最终清理
+        if: always()
+        run: |
+          docker stop $(docker ps -q) 2>/dev/null || true
+          docker system prune -a -f --volumes 2>/dev/null || true
+          echo "清理完成"
