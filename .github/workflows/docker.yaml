@@ -8,6 +8,12 @@ on:
   # 手动触发
   workflow_dispatch:
 
+  # 修改 images.txt 后自动触发（保活提交不触发，避免月初双跑）
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '.github/keepalive.txt'
+
 # 保活提交需要写 contents；其余权限显式收敛为 none
 permissions:
   contents: write
