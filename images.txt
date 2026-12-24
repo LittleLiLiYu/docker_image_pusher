@@ -1,2 +1,1 @@
-pgsty/silo:RELEASE.2026-12-16T00-00-00Z
-mysql:8.4
+circleci/mysql:8.0.28
