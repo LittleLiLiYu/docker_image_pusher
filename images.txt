@@ -1,1 +1,2 @@
 circleci/mysql:8.0.28
+docker.io/library/mysql:8.4
